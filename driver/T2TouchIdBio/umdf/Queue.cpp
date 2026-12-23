@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // Queue.cpp - WBDI IOCTL dispatch.
+// Modified 2026-12-23: bound same-request retries after NoMatch.
 #include "Internal.h"
+#include "NoMatchRetry.h"
 #include "../WbdiBir.h"
 // Transport policy (Native IPv6 <-> IPv4 tunnel auto-switch): see the header
 // comment in TransportMode.h. This file only feeds it events
@@ -2100,6 +2102,8 @@ void HandleCaptureVerify(_In_ WDFREQUEST Request, const CaptureKey& key)
     // g_suspendGeneration, so it runs either entirely before the check (the Match is
     // discarded) or entirely after the completion (committed before suspend began).
     std::unique_lock<std::mutex> commitLock(g_captureRequestCommitMu, std::defer_lock);
+    using RetryPolicy = t2::capture::NoMatchRetry;
+    RetryPolicy noMatchRetry;
     if (outcome != VerifyOutcome::Cancelled) {
         for (;;) {
             bool connectionRetryExhausted = true;
@@ -2267,11 +2271,34 @@ void HandleCaptureVerify(_In_ WDFREQUEST Request, const CaptureKey& key)
                 continue; // the cancel / power checks at the top of the next round apply
             }
             if (outcome == VerifyOutcome::NoMatch) {
-                // Hybrid: end the SEP transaction (Cancel already sent) but keep
-                // this WBF CAPTURE pending and open a new StartMatch session.
-                T2BioLog("CAPTURE_DATA(verify): no match — restarting bounded "
-                         "verify under the same pending CAPTURE (hybrid)");
-                continue;
+                // The previous connection is out of scope. Give teardown and
+                // finger lift time before ONE new full verify on a fresh link.
+                // Never reset the ordinal fence or reuse a previous match.
+                const auto action = noMatchRetry.AfterNoMatch([&](unsigned ms) {
+                    if (!cancelEvent) return RetryPolicy::Wait::Failed;
+                    const DWORD rc = WaitForSingleObject(cancelEvent, ms);
+                    if (rc == WAIT_TIMEOUT) return RetryPolicy::Wait::Elapsed;
+                    if (rc == WAIT_OBJECT_0) return RetryPolicy::Wait::Interrupted;
+                    return RetryPolicy::Wait::Failed;
+                });
+                if (action == RetryPolicy::Action::Retry) {
+                    T2BioLog("CAPTURE_DATA: NoMatch; one full retry after %u ms",
+                             RetryPolicy::delayMs);
+                    continue;
+                }
+                if (action == RetryPolicy::Action::Cancel) {
+                    // Re-enter the existing display/power/cancel gate, which
+                    // distinguishes suspend from permanent WBF cancellation.
+                    outcome = VerifyOutcome::Cancelled;
+                    continue;
+                }
+                if (action == RetryPolicy::Action::Fail) {
+                    T2BioLog("CAPTURE_DATA: NoMatch wait unavailable; ending capture");
+                    outcome = VerifyOutcome::TransportError;
+                } else {
+                    T2BioLog("CAPTURE_DATA: retry exhausted; returning NoMatch to WBF");
+                }
+                break;
             }
             if (outcome == VerifyOutcome::Timeout) {
                 // matchWindow elapsed with no finger / no verdict. Restart so the
